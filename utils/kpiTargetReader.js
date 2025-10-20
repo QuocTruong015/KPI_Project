@@ -1,6 +1,41 @@
 import pkg from "xlsx";
 const XLSX = pkg;
 
+// robust number parsing shared across functions
+const parseNumber = (v) => {
+  if (v === null || v === undefined) return NaN;
+  let s = String(v).trim();
+  if (s === "") return NaN;
+  const isParen = /^\(.*\)$/.test(s);
+  if (isParen) s = s.replace(/^\(|\)$/g, "");
+  s = s.replace(/[^0-9,\.\-]/g, "");
+
+  const lastDot = s.lastIndexOf('.');
+  const lastComma = s.lastIndexOf(',');
+  if (lastDot !== -1 && lastComma !== -1) {
+    if (lastComma > lastDot) {
+      s = s.replace(/\./g, '');
+      s = s.replace(/,/g, '.');
+    } else {
+      s = s.replace(/,/g, '');
+    }
+  } else if (lastComma !== -1 && lastDot === -1) {
+    const parts = s.split(',');
+    const last = parts[parts.length - 1];
+    if (parts.length > 1 && last.length === 3) {
+      s = parts.join('');
+    } else {
+      s = s.replace(/,/g, '.');
+    }
+  } else {
+    s = s.replace(/,/g, '');
+  }
+
+  const n = Number(s);
+  if (isNaN(n)) return NaN;
+  return isParen ? -Math.abs(n) : n;
+};
+
 /**
  * Đọc file KPI Target → tìm dòng theo Month, Position, và mô tả KPI (nếu có)
  * @param {string} filePath - Đường dẫn file Excel KPI
@@ -67,23 +102,9 @@ export const readKpiTarget = (filePath, position = "Service Staff") => {
     // Nếu cột mô tả trống hoàn toàn → cho phép bỏ qua desc
     const matchDesc =
       desc === "" ||
-      desc.includes("tổng lợi nhuận gộp") ||
-      desc.includes("toàn bộ mảng dịch vụ") ||
-      desc.includes("gross profit");
+      desc.includes("toàn bộ mảng dịch vụ") ;
 
-    // parse target robustly (commas, currency symbols, parentheses)
-    const parseCurrency = (v) => {
-      if (v === null || v === undefined) return NaN;
-      let s = String(v).trim();
-      if (s === "") return NaN;
-      const isParen = /^\(.*\)$/.test(s);
-      s = s.replace(/[^0-9.\-]/g, "");
-      const n = Number(s);
-      if (isNaN(n)) return NaN;
-      return isParen ? -Math.abs(n) : n;
-    };
-
-    const parsedTarget = parseCurrency(targetCell);
+    const parsedTarget = parseNumber(targetCell);
 
     if (matchMonth && matchPos && matchDesc && !isNaN(parsedTarget)) {
       console.log(`--> Matched row. Adding target ${parsedTarget}`);
@@ -99,4 +120,57 @@ export const readKpiTarget = (filePath, position = "Service Staff") => {
 
   console.log(`✅ Tổng target tìm được: ${totalTarget}`);
   return Number(totalTarget.toFixed(2));
+};
+
+/**
+ * Đọc KPI target cho KPI2: mô tả có dạng 'Tổng lợi nhuận gộp tháng <M> ... trong 3 tháng <m-3,m-2,m-1>'
+ * @param {string} filePath
+ * @param {string} position
+ */
+export const readKpiTargetKPI2 = (filePath, position = "Service Staff") => {
+  const workbook = XLSX.readFile(filePath, { cellFormula: false });
+  const sheetName = workbook.SheetNames[0];
+  const sheet = workbook.Sheets[sheetName];
+  const jsonData = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+
+  const now = new Date();
+  const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const monthNum = lastMonth.getMonth() + 1; // 1-12
+  const year = lastMonth.getFullYear();
+  const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  const monthShort = monthNames[lastMonth.getMonth()].toLowerCase(); // 'sep'
+
+  const normalizeText = (s) =>
+    String(s || "").toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+
+  let total = 0;
+  jsonData.forEach((row) => {
+    const descRaw = String(row['KPI Description'] || row['KPI Desciption'] || '');
+    const pos = String(row['Position'] || '').toLowerCase();
+    const targetCell = row['Target (100%)'] ?? row['Target'] ?? row['Target(100%)'] ?? '';
+
+    const desc = normalizeText(descRaw);
+    const matchPos = pos === position.toLowerCase();
+
+    // keywords: 'tong loi nhuan gop' and month presence: either month number 'thang 9' or month short 'sep' or 'sep-2025'
+    const keywords = ['tong loi nhuan gop', 'loi nhuan gop', 'total gross profit'];
+    const hasKeyword = keywords.some(k => desc.includes(k));
+
+    const monthPatterns = [
+      `thang ${monthNum}`,
+      `thang ${String(monthNum).padStart(2,'0')}`,
+      monthShort,
+      `${monthShort}-${year}`,
+      `${monthNum}-${year}`,
+      `${monthNum}/${year}`
+    ];
+    const hasMonth = monthPatterns.some(p => desc.includes(p));
+
+    const parsed = parseNumber(targetCell);
+    if (hasKeyword && hasMonth && matchPos && !isNaN(parsed)) {
+      total += parsed;
+    }
+  });
+
+  return Number(total.toFixed(2));
 };
